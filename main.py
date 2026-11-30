@@ -24,6 +24,10 @@ import ctypes
 # PrintWindow 标志: 读取 GPU/DirectX 渲染内容
 PW_RENDERFULLCONTENT = 0x00000002
 
+# 运行模式
+WORKFLOW_BOTTLE = "刷瓶子"
+WORKFLOW_ACHIEVEMENT = "做成就"
+
 
 def is_packaged():
     """是否处于打包后的运行环境(PyInstaller / Nuitka)"""
@@ -1014,13 +1018,55 @@ class AutoTeamPirate(QThread):
                         continue
 
                     # 执行自动化流程
-                    self.execute_team_pirate_workflow()
+                    self.execute_workflow()
 
                 # 短暂延迟
                 time.sleep(0.2)
             except Exception as e:
                 self.log_message.emit(f"错误: {str(e)}")
                 time.sleep(5)  # 出错后等待一段时间
+
+    def execute_workflow(self):
+        """按界面选择的模式执行对应流程"""
+        if window.workflow_combo.currentText() == WORKFLOW_ACHIEVEMENT:
+            self.execute_achievement_workflow()
+        else:
+            self.execute_team_pirate_workflow()
+
+    def execute_achievement_workflow(self):
+        """按固定顺序点击各模板完成成就流程"""
+        # 更新一下窗口位置
+        self.game_window.update_window_position()
+
+        # 如果窗口最小化，先恢复
+        if win32gui.IsIconic(self.game_window.hwnd):
+            win32gui.ShowWindow(self.game_window.hwnd, win32con.SW_RESTORE)
+
+        steps = (
+            ("target", 0.1),
+            ("attack", 0.1),
+            ("multi_select", 0.1),
+            ("gojoin", 0.1),
+            ("select_all", 0.1),
+            ("return_home", 0),
+        )
+
+        bFind = False
+        for index, (template_name, delay) in enumerate(steps):
+            # 用下一阶段的模板校验界面是否真的切换过去了; 最后一步没有下一阶段
+            check_target = steps[index + 1][0] if index + 1 < len(steps) else None
+            if self.find_template(template_name, click=True, log=False,
+                                      threshold=0.9, delay=delay,
+                                      check_target_temp=check_target, try_count=1):
+                self.status_update.emit(f"做成就: 点击 {template_name}...")
+                bFind = True
+        if bFind:
+            self.log_message.emit("做成就流程完成")
+            return True
+        else:
+            self.log_message.emit(f"做成就失败")
+            time.sleep(1)
+            return False
 
     def find_template(self, template_name, screenshot=None, click=False, log=True, threshold=None, delay=0.2, check_target_temp=None, try_count=1):
         bNewScreenShot = screenshot is None
@@ -1073,7 +1119,7 @@ class AutoTeamPirate(QThread):
         if win32gui.IsIconic(self.game_window.hwnd):
             win32gui.ShowWindow(self.game_window.hwnd, win32con.SW_RESTORE)
 
-        """执行自动组队打海盗流程"""
+        """执行自动组队打海盗流程 begin"""
         bAnySuccess = self.find_template("league", click=True) or self.find_template("empire", click=True)
         bAnySuccess = self.find_template("wars", click=True) or bAnySuccess
         bAnySuccess = self.process_join_teams() or bAnySuccess
@@ -1095,6 +1141,7 @@ class AutoTeamPirate(QThread):
 
         if self.force_open_bottle or self.idle_count >= 10:
             self.try_open_bottle()
+        """执行自动组队打海盗流程 end"""
 
         if bAnySuccess:
             time.sleep(1)
@@ -1475,6 +1522,12 @@ class MainWindow(QMainWindow):
         self.stop_button.setEnabled(False)
         self.stop_button.clicked.connect(self.stop_automation)
         control_layout.addWidget(self.stop_button)
+
+        # 运行模式选择
+        self.workflow_combo = QComboBox()
+        self.workflow_combo.addItems([WORKFLOW_BOTTLE, WORKFLOW_ACHIEVEMENT])
+        self.workflow_combo.setCurrentText(WORKFLOW_BOTTLE)
+        control_layout.addWidget(self.workflow_combo)
 
         window_layout = QHBoxLayout()
         control_layout.addLayout(window_layout)
