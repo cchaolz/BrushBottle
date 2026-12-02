@@ -984,6 +984,82 @@ class TemplateMatchingEngine:
             return []
 
 
+def is_team_full(screenshot, center, icon_size, threshold=0.9):
+    """判断 canjoin 图标右侧的 'N/M' 是否已满员(N == M)
+
+    思路: 比例数字整体随 UI 缩放, 位置相对图标固定。切出数字区后按亮色二值化,
+          再按"零墨迹列"切成字块, 用中间那块 '/' 把左右分开; 分母和分子相同
+          (20/20、40/40...) 时左右两半像素一致, 做归一化相关即可判定。
+          这样不用 OCR, 也不用为每个档位单独加模板。
+
+    Args:
+        screenshot: 游戏截图(BGR)
+        center: canjoin 匹配结果的中心点 (x, y)
+        icon_size: canjoin 模板尺寸 (w, h), 用来推算数字区位置
+    """
+    cx, cy = center
+    icon_w, icon_h = icon_size
+
+    x1 = max(0, int(cx + 0.6 * icon_w))
+    x2 = min(screenshot.shape[1], int(cx + 4.0 * icon_w))
+    if x2 - x1 < 10:
+        return False
+
+    # 数字区行高随 UI 缩放变化, 试几个窗口宽度, 取第一个切得出字块的
+    strip = cv2.cvtColor(screenshot[:, x1:x2], cv2.COLOR_BGR2GRAY)
+    for y_factor in (0.35, 0.45, 0.55):
+        y1 = max(0, int(cy - y_factor * icon_h))
+        y2 = min(strip.shape[0], int(cy + y_factor * icon_h))
+        if y2 - y1 < 5:
+            continue
+
+        mask = (strip[y1:y2] > 175).astype(np.uint8)
+        if mask.sum() == 0:
+            continue
+
+        # 去掉上下空白, 只保留数字所在的行带
+        rows = np.nonzero(mask.sum(axis=1))[0]
+        mask = mask[rows[0]:rows[-1] + 1]
+        if mask.shape[0] < 5:
+            continue
+
+        # 按零墨迹列切出字块
+        groups = []
+        start = None
+        col_sums = mask.sum(axis=0)
+        for index, value in enumerate(col_sums):
+            if value > 0 and start is None:
+                start = index
+            elif value == 0 and start is not None:
+                groups.append((start, index))
+                start = None
+        if start is not None:
+            groups.append((start, len(col_sums)))
+
+        # 形如 20/20 是 5 块(2|0|/|2|0), 5/5 是 3 块, 100/100 是 7 块; 偶数块说明取景跑偏了
+        if len(groups) not in (3, 5, 7):
+            continue
+
+        middle = len(groups) // 2
+        left = mask[:, groups[0][0]:groups[middle - 1][1]]
+        right = mask[:, groups[middle + 1][0]:groups[-1][1]]
+        if left.shape[1] < 3 or right.shape[1] < 3:
+            continue
+
+        height = max(left.shape[0], right.shape[0])
+        width = max(left.shape[1], right.shape[1])
+        left_img = cv2.resize(left * 255, (width, height), interpolation=cv2.INTER_NEAREST)
+        right_img = cv2.resize(right * 255, (width, height), interpolation=cv2.INTER_NEAREST)
+
+        if left_img.std() == 0 and right_img.std() == 0:
+            return bool((left_img == right_img).all())
+
+        score = float(cv2.matchTemplate(left_img, right_img, cv2.TM_CCOEFF_NORMED).max())
+        return score >= threshold
+
+    return False
+
+
 class AutoTeamPirate(QThread):
     """自动组队打海盗线程"""
 
@@ -1288,8 +1364,15 @@ class AutoTeamPirate(QThread):
         self.log_message.emit(f"找到 {len(matches)} 个可能可加入的队伍")
 
         bSuccess = False
+        canjoin_size = self.template_engine.template_dimensions.get("canjoin")
+        # 队伍列表那一帧, 循环内 screenshot 会被点击后的新帧覆盖
+        list_screenshot = screenshot
         # 遍历所有可能的队伍
         for pos_x, pos_y, score in matches:
+            if canjoin_size and is_team_full(list_screenshot, (pos_x, pos_y), canjoin_size):
+                self.log_message.emit(f"位置 ({pos_x}, {pos_y}) 队伍已满，跳过")
+                continue
+
             self.status_update.emit(f"正在检查位置 ({pos_x}, {pos_y}) 的队伍...")
 
             # 点击该位置
@@ -1334,7 +1417,7 @@ class AutoTeamPirate(QThread):
                 self.log_message.emit("未找到加入按钮，继续检查下一个")
                 self.back()
 
-        return bSuccess
+        return bSuccess or self.find_template("inwars", log=False)
 
     def select_free_team(self, listFreeTemplate=None, bFirstTime=True, drag_delay=0.1):
         """选择空闲的队伍位置"""
